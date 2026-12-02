@@ -1116,7 +1116,7 @@ class TimeSeriesGenerator:
         df = pd.DataFrame({
             "time": np.arange(self.length),
             "data": np.asarray(series, dtype=float),
-            "stationary": np.ones(self.length,dtype=int),
+            "stationary": np.zeros(self.length,dtype=int),
             "seasonal": np.zeros(self.length,dtype=int)})
 
         return df, info
@@ -1214,7 +1214,6 @@ class TimeSeriesGenerator:
     
         df.loc[:, 'data'] = series
         df.loc[:, 'stationary'] = 0
-        df.loc[:, 'point_anom_single'] = 1
 
         if is_loc:
             point_anom_label = np.zeros(n, dtype=int)
@@ -1264,7 +1263,6 @@ class TimeSeriesGenerator:
     
         df.loc[:, 'data'] = series
         df.loc[:, 'stationary'] = 0
-        df.loc[:, 'point_anom_multi'] = 1
 
         if is_loc:
             point_anom_label = np.zeros(n, dtype=int)
@@ -1801,7 +1799,6 @@ class TimeSeriesGenerator:
 
         df.loc[:, "data"] = series
         df.loc[:, "stationary"] = 0
-        df.loc[:, "collect_anom"] = 1
 
         if is_loc is True:
             collect_anom_label = np.zeros(
@@ -1987,22 +1984,28 @@ class TimeSeriesGenerator:
         anomaly_strength=1,
         max_attempts=10,
         is_loc=True,
-        scale_factor=1
+        scale_factor=1,
+        min_seasonal_visibility=0.40,
+        min_anomaly_visibility=0.80,
     ):
         series_original = df["data"].copy()
         n = len(series_original)
 
-        # --------------------------------------------------
-        # Reconstruct an existing seasonal context
-        # --------------------------------------------------
-        period, seasonal_context = (
-            self._get_fourier_context(
-                seasonal_info=seasonal_info,
-                n=n
-            )
-        )
+        # A minimum visibility constraint is meaningful only for an
+        # actual phase inversion, not an arbitrary amplitude spike.
+        if not np.isfinite(anomaly_strength) or anomaly_strength <= 0:
+            raise ValueError("anomaly_strength must be positive and finite")
+        if min_seasonal_visibility < 0 or not np.isfinite(min_seasonal_visibility):
+            raise ValueError("min_seasonal_visibility must be finite and nonnegative")
+        if min_anomaly_visibility < 0 or not np.isfinite(min_anomaly_visibility):
+            raise ValueError("min_anomaly_visibility must be finite and nonnegative")
 
         for attempt in range(max_attempts):
+            # Multiple seasonality: retry another period when necessary.
+            # Single seasonality: the same period is used.
+            period, seasonal_context = self._get_fourier_context(
+                seasonal_info=seasonal_info, n=n
+            )
             min_distance = max(
                 1,
                 int((0.05 - attempt * 0.003) * n)
@@ -2015,6 +2018,7 @@ class TimeSeriesGenerator:
 
             # These store the actual anomaly intervals.
             anomaly_intervals = []
+            visibility_by_center = {}
 
             # --------------------------------------------------
             # Find contextual points from the actual
@@ -2092,10 +2096,79 @@ class TimeSeriesGenerator:
                 if i in candidate_range
             ])
 
+            # --------------------------------------------------
+            # Require visible seasonal context AND a meaningful
+            # local inversion relative to other signal components.
+            # No seasonal scaling or anomaly amplitude is changed.
+            # --------------------------------------------------
+            observed = series_original.to_numpy(dtype=float)
+            background = observed - seasonal_context
+            eligible = []
+            for center in candidate_indices:
+                center = int(center)
+                anomaly_length = min(max(int(period * 0.5), 10), int(0.2 * n))
+                start = max(0, center - anomaly_length // 2)
+                end = min(n, start + anomaly_length)
+                if end <= start:
+                    continue
+
+                radius = max(2 * period, 2 * anomaly_length, 20)
+                lo = max(0, center - radius)
+                hi = min(n, center + radius)
+
+                # Remove linear drift from the non-target background,
+                # retaining noise and competing seasonal components.
+                local_bg = background[lo:hi]
+                t_local = np.arange(len(local_bg), dtype=float)
+                t_centered = t_local - t_local.mean()
+                denom = float(np.dot(t_centered, t_centered))
+                slope = (float(np.dot(t_centered, local_bg - local_bg.mean()))
+                         / denom) if denom > 0 else 0.0
+                nuisance = local_bg - (local_bg.mean() + slope * t_centered)
+                nuisance_sd = max(float(np.std(nuisance)), 1e-8)
+
+                seasonal_visibility = (
+                    float(np.std(seasonal_context[lo:hi])) / nuisance_sd
+                )
+                inversion = 2.0 * anomaly_strength * seasonal_context[start:end]
+                anomaly_visibility = (
+                    float(np.sqrt(np.mean(inversion ** 2))) / nuisance_sd
+                )
+
+                # Record visibility for every candidate.
+                visibility_by_center[center] = (
+                    seasonal_visibility,
+                    anomaly_visibility,
+                )
+
+                # Prefer candidates satisfying both thresholds.
+                if (
+                    seasonal_visibility >= min_seasonal_visibility
+                    and anomaly_visibility >= min_anomaly_visibility
+                ):
+                    eligible.append(center)
+
+                # If too few candidates pass, use the strongest available
+                # candidates instead of failing generation.
+                use_fallback = len(eligible) < num_anomalies
+
+                if use_fallback:
+                    candidate_indices = np.asarray(
+                        sorted(
+                            visibility_by_center,
+                            key=lambda c: visibility_by_center[c][1],
+                            reverse=True,
+                        ),
+                        dtype=int,
+                    )
+                else:
+                    candidate_indices = np.asarray(eligible, dtype=int)
+
+
             if len(candidate_indices) == 0:
                 print(
                     f"[Attempt {attempt + 1}] "
-                    f"No candidates found for "
+                    f"No candidates passed contextual visibility for "
                     f"n={n}, period={period}"
                 )
                 continue
@@ -2104,7 +2177,9 @@ class TimeSeriesGenerator:
             # Select anomaly centers with spacing
             # --------------------------------------------------
             candidates = candidate_indices.copy()
-            np.random.shuffle(candidates)
+
+            if not use_fallback:
+                np.random.shuffle(candidates)
 
             for center in candidates:
                 if all(
@@ -2140,7 +2215,8 @@ class TimeSeriesGenerator:
                     ):
                         break
 
-            if len(selected_starts) == 0:
+            # Do not silently generate fewer anomalies than requested.
+            if len(selected_starts) < num_anomalies:
                 continue
 
             # --------------------------------------------------
@@ -2192,7 +2268,12 @@ class TimeSeriesGenerator:
                 f"failed for n={n}"
             )
 
-            return df, None
+            raise ValueError(
+            f"Contextual anomaly generation failed: "
+            f"no candidate satisfied visibility thresholds "
+            f"after {max_attempts} attempts. "
+            f"n={n}, period={period}"
+            )
 
         # --------------------------------------------------
         # Sort anomaly intervals
@@ -2243,12 +2324,21 @@ class TimeSeriesGenerator:
             "periods": [period],
             "period_meanings": {
                 period: period_meaning
-            }
+            },
+            "seasonal_visibility_ratios": [
+                float(visibility_by_center[c][0]) for c in sorted(selected_starts)
+            ],
+            "anomaly_visibility_ratios": [
+                float(visibility_by_center[c][1]) for c in sorted(selected_starts)
+            ],
+            "visibility_thresholds": {
+                "seasonal": float(min_seasonal_visibility),
+                "anomaly": float(min_anomaly_visibility),
+            },
         }
 
         df.loc[:, "data"] = series
         df.loc[:, "stationary"] = 0
-        df.loc[:, "context_anom"] = 1
         df.loc[:, "seasonal"] = 1
 
         # --------------------------------------------------
@@ -2279,15 +2369,13 @@ class TimeSeriesGenerator:
         if slope is None:
             slope = random.uniform(0.05,0.5) / (len(series) / 100)
         slope = sign * abs(slope)        
-        trend = intercept + slope * np.arange(len(series)) + np.random.normal(0, noise_std, len(series))
-        series += trend * scale_factor
+        trend = intercept + slope * np.arange(len(series))
+        noise = np.random.normal(0, noise_std, len(series))
+        series += (trend + noise) * scale_factor
         info = {'type' : 'trend', 'subtype': 'deterministic_linear', 'sign': sign, 'slope': slope, 'intercept': intercept}
+        info["trend_component"] = (trend * scale_factor).copy()
         df.loc[:,'data'] = series
         df.loc[:,'stationary'] = 0
-        if sign > 0:
-            df.loc[:,'det_lin_up'] = 1
-        else:
-            df.loc[:,'det_lin_down'] = 1
         return df, info
 
     def generate_deterministic_trend_quadratic(self, df, sign=None, a=None, b=None, c=None,noise_std=None, scale_factor=1,asymmetric=False, location="center"):
@@ -2320,11 +2408,10 @@ class TimeSeriesGenerator:
         noise = np.random.normal(0, noise_std, length)
 
         info = {'type' : 'trend', 'subtype': 'deterministic_quadratic','sign': sign, 'a': a, 'b': b, 'c': c}
-    
+        info["trend_component"] = trend.copy()
         series += trend + noise
         df.loc[:, 'data'] = series
         df.loc[:, 'stationary'] = 0
-        df.loc[:, 'det_quad'] = 1
         return df, info
 
     def generate_deterministic_trend_cubic(self, df, sign=None, amplitude=10, noise_std=None,scale_factor=1, asymmetric=False, location="center"):
@@ -2363,10 +2450,9 @@ class TimeSeriesGenerator:
         series += trend * scale_factor + noise
 
         info = {'type' : 'trend', 'subtype': 'deterministic_cubic','sign': sign, 'a': a, 'b': b}
-        
+        info["trend_component"] = (trend * scale_factor).copy()
         df.loc[:, 'data'] = series
         df.loc[:, 'stationary'] = 0
-        df.loc[:, 'det_cubic'] = 1
         return df, info
 
     def generate_deterministic_trend_exponential(self, df, sign=None, a=None, b=None, noise_std=None, scale_factor=1):
@@ -2392,10 +2478,9 @@ class TimeSeriesGenerator:
         series += trend + noise*3
 
         info = {'type' : 'trend', 'subtype': 'deterministic_exponential','sign': sign, 'a': a, 'b': b}
-    
+        info["trend_component"] = trend.copy()
         df.loc[:, 'data'] = series
         df.loc[:, 'stationary'] = 0
-        df.loc[:, 'det_exp'] = 1
         return df, info
 
     def generate_deterministic_trend_damped(self, df, sign=None, a=None, b=None, damping_rate=None, noise_std=None, scale_factor=1):
@@ -2407,12 +2492,12 @@ class TimeSeriesGenerator:
         damping_rate = damping_rate if damping_rate is not None else random.uniform(0.005, 0.01)
         t = np.arange(len(series))
         noise = np.random.normal(0, noise_std, len(series))
-        trend = (a * t + b) * np.exp(-damping_rate * t) * scale_factor + noise
-        series += trend
+        trend = (a * t + b) * np.exp(-damping_rate * t) * scale_factor
+        series += trend + noise
         info = {'type' : 'trend', 'subtype': 'deterministic_damped','damping_rate': damping_rate, 'a': a, 'b': b}
+        info["trend_component"] = trend.copy()
         df.loc[:, 'data'] = series
         df.loc[:,'stationary'] = 0
-        df.loc[:, 'det_damped'] = 1
         return df,info
 
     #TRENDS - STOCHASTIC TRENDS
@@ -3051,10 +3136,6 @@ class TimeSeriesGenerator:
         df.loc[:, "stationary"] = 0
         df.loc[:, "seasonal"] = 1
 
-        if kind == "single":
-            df.loc[:, "single_seas"] = 1
-        else:
-            df.loc[:, "multiple_seas"] = 1
 
         # =====================================================
         # METADATA
@@ -3096,6 +3177,8 @@ class TimeSeriesGenerator:
                 "composition_mode": True,
                 "calibration_difference_order": int(difference_order),
             }
+
+        info["seasonal_component"] = fourier.copy()
 
         return df, info
 
@@ -3159,8 +3242,7 @@ class TimeSeriesGenerator:
             "time":np.arange(n),
             "data":series,
             "stationary":np.zeros(n,dtype=int),
-            "seasonal":np.ones(n,dtype=int),
-            "single_seas":np.ones(n,dtype=int)})
+            "seasonal":np.ones(n,dtype=int)})
 
         # METADATA
 
@@ -3174,6 +3256,8 @@ class TimeSeriesGenerator:
             "scale_factor":scale_factor,
             "num_harmonics":num_harmonics,
             "coefficients":coefficients}
+
+        info["seasonal_component"] = (fourier * scale_factor).copy()
 
         return df, info
 
@@ -3267,8 +3351,7 @@ class TimeSeriesGenerator:
             "time":np.arange(n),
             "data":series,
             "stationary":np.zeros(n,dtype=int),
-            "seasonal":np.ones(n,dtype=int),
-            "multiple_seas":np.ones(n,dtype=int)})
+            "seasonal":np.ones(n,dtype=int)})
 
         # METADATA
 
@@ -3281,7 +3364,8 @@ class TimeSeriesGenerator:
             "noise_std": noise_std,
             "scale_factor": scale_factor,
             "num_harmonics": num_harmonics,
-            "coefficients": coefficients_meta}
+            "coefficients": coefficients_meta,}
+        info["seasonal_component"] = (fourier * scale_factor).copy()
 
         return df, info
 
@@ -3549,10 +3633,8 @@ class TimeSeriesGenerator:
         df = pd.DataFrame({
             "time": np.arange(n),
             "data": series,
-            "stochastic_component": series.copy(),
-            "stationary": np.ones(n).astype(int),
-            "seasonal": np.ones(n).astype(int),
-            "sarma": np.ones(n).astype(int)
+            "stationary": np.zeros(n).astype(int),
+            "seasonal": np.ones(n).astype(int)
         })
 
         # =====================================================
@@ -3796,11 +3878,8 @@ class TimeSeriesGenerator:
         df = pd.DataFrame({
             "time": np.arange(n),
             "data":series,
-            "stationary_core": sarma_core,
-            "stochastic_component": stochastic_component,
             "stationary": np.zeros(n).astype(int),
-            "seasonal": np.ones(n).astype(int),
-            "sarima": np.ones(n).astype(int)})
+            "seasonal": np.ones(n).astype(int)})
 
 
         # METADATA
@@ -3954,50 +4033,146 @@ class TimeSeriesGenerator:
 
     #STRUCTURAL BREAKS
     
-    def generate_mean_shift(self, df, num_breaks=1, scale_factor=1, is_loc=True, signs=None, location=None, 
-                            noise_std=None, seasonal_period=None, slope=None, intercept=None):
-        series = df['data'].copy()
+    def generate_mean_shift(
+        self,
+        df,
+        num_breaks=1,
+        scale_factor=1,
+        is_loc=True,
+        signs=None,
+        location=None,
+        noise_std=None,
+        seasonal_period=None,
+        slope=None,
+        intercept=None,
+        trend_component=None,
+        seasonal_component=None,
+    ):
+        series = df["data"].to_numpy(dtype=float, copy=True)
         n = len(series)
-        noise_std = noise_std if noise_std is not None else np.random.uniform(0.01, 0.05)
+
+        noise_std = (
+            noise_std if noise_std is not None
+            else np.random.uniform(0.01, 0.05)
+        )
+
         min_distance = 0.1 * n
         created_breaks = []
         magnitudes = []
-        info = []
-        
-        if seasonal_period is None:
-            seasonal_component = np.zeros(n)
-            shift_target = series.copy()
 
-        elif isinstance(seasonal_period, int):
-            stl = STL(series, period=seasonal_period, robust=True)
-            result = stl.fit()
+        level_component = np.zeros(n, dtype=float)
 
-            seasonal_component = result.seasonal
-            shift_target = series - seasonal_component
+        # =====================================================
+        # DETERMINISTIC TREND COMPONENT
+        # =====================================================
 
-        elif isinstance(seasonal_period, (list, tuple)):
-            mstl = MSTL(series, periods=seasonal_period)
-            result = mstl.fit()
+        if trend_component is not None:
+            trend_component = np.asarray(
+                trend_component, dtype=float
+            )
 
-            seasonal_component = result.seasonal
-            shift_target = series - seasonal_component.sum(axis=1)
+        elif slope is not None and intercept is not None:
+            trend_component = (
+                intercept + slope * np.arange(n)
+            )
 
         else:
-            raise ValueError("seasonal_period must be None, an int, or a list/tuple of ints.")
-        # Decide break points
-        if num_breaks == 1 and location in ["beginning", "middle", "end"]:
+            trend_component = np.zeros(n, dtype=float)
+
+        if trend_component.shape != (n,):
+            raise ValueError(
+                "trend_component must match series length."
+            )
+
+        if not np.all(np.isfinite(trend_component)):
+            raise ValueError(
+                "trend_component contains non-finite values."
+            )
+
+        detrended_series = series - trend_component
+
+        # =====================================================
+        # SEASONAL COMPONENT
+        # =====================================================
+
+        if seasonal_component is not None:
+            seasonal_component = np.asarray(
+                seasonal_component, dtype=float
+            )
+
+        elif isinstance(seasonal_period, (int, np.integer)):
+            result = STL(
+                detrended_series,
+                period=int(seasonal_period),
+                robust=True
+            ).fit()
+
+            seasonal_component = np.asarray(
+                result.seasonal, dtype=float
+            )
+
+        elif isinstance(seasonal_period, (list, tuple)):
+            result = MSTL(
+                detrended_series,
+                periods=seasonal_period
+            ).fit()
+
+            seasonal_component = np.asarray(
+                result.seasonal, dtype=float
+            )
+
+            if seasonal_component.ndim == 2:
+                seasonal_component = seasonal_component.sum(
+                    axis=1
+                )
+
+        elif seasonal_period is None:
+            seasonal_component = np.zeros(n, dtype=float)
+
+        else:
+            raise ValueError(
+                "seasonal_period must be None, "
+                "an int, or a list/tuple of ints."
+            )
+
+        if seasonal_component.shape != (n,):
+            raise ValueError(
+                "seasonal_component must match series length."
+            )
+
+        if not np.all(np.isfinite(seasonal_component)):
+            raise ValueError(
+                "seasonal_component contains non-finite values."
+            )
+
+        # Use residual fluctuations to determine shift magnitude.
+        residual_component = (
+            series
+            - trend_component
+            - seasonal_component
+        )
+
+        # =====================================================
+        # DECIDE BREAK POINTS
+        # =====================================================
+
+        if num_breaks == 1 and location in (
+            "beginning", "middle", "end"
+        ):
             if location == "beginning":
-                break_points = [
-                    np.random.randint(int(0.1 * n), int(0.3 * n))
-                ]
+                bounds = (0.1, 0.3)
             elif location == "middle":
-                break_points = [
-                    np.random.randint(int(0.4 * n), int(0.6 * n))
-                ]
+                bounds = (0.4, 0.6)
             else:
-                break_points = [
-                    np.random.randint(int(0.7 * n), int(0.9 * n))
-                ]
+                bounds = (0.7, 0.9)
+
+            break_points = [
+                int(np.random.randint(
+                    int(bounds[0] * n),
+                    int(bounds[1] * n)
+                ))
+            ]
+
         else:
             lower = max(1, int(0.1 * n))
             upper = min(n, int(0.9 * n))
@@ -4008,14 +4183,14 @@ class TimeSeriesGenerator:
                 raw_point = int(np.random.choice(candidates))
                 point = raw_point
 
-                if isinstance(seasonal_period, int):
+                if isinstance(seasonal_period, (int, np.integer)):
                     point -= point % seasonal_period
 
                 elif isinstance(seasonal_period, (list, tuple)):
                     period = int(np.random.choice(seasonal_period))
                     point -= point % period
 
-                # Accept phase alignment only if the result is valid.
+                # Accept phase alignment only if valid.
                 if (
                     not lower <= point < upper
                     or any(
@@ -4040,42 +4215,83 @@ class TimeSeriesGenerator:
                 )
 
         if signs is None or len(signs) != len(break_points):
-            raise ValueError("signs must be a list with the same length as the number of breaks.")
+            raise ValueError(
+                "signs must be a list with the same "
+                "length as the number of breaks."
+            )
 
-        info = {'type': 'structural_break', 'subtype': 'mean_shift', 'num_breaks':num_breaks, 'location' : location}
-        
+        info = {
+            "type": "structural_break",
+            "subtype": "mean_shift",
+            "num_breaks": len(break_points),
+            "location": location
+        }
+
+        # =====================================================
+        # APPLY MEAN SHIFTS
+        # =====================================================
+
         prev_point = 0
-        # Apply shifts
+
         for i, break_point in enumerate(break_points):
-            segment = shift_target.iloc[prev_point:break_point].to_numpy()
+
+            segment = residual_component[
+                prev_point:break_point
+            ]
+
             if len(segment) == 0:
-                raise ValueError("Mean shift cannot use an empty segment.")
+                raise ValueError(
+                    "Mean shift cannot use an empty segment."
+                )
+
             local_std = np.std(segment)
+
             if not np.isfinite(local_std):
-                raise ValueError("Mean-shift segment has a non-finite standard deviation.")
+                raise ValueError(
+                    "Mean-shift segment has a non-finite "
+                    "standard deviation."
+                )
+
             magnitude = np.random.uniform(1.5, 3) * local_std
+
             magnitudes.append(magnitude)
-            level_shift = signs[i] * magnitude
-            shift_target[break_point:] += level_shift * scale_factor 
+
+            level_shift = (
+                signs[i] * magnitude * scale_factor
+            )
+
+            # Store cumulative level changes.
+            level_component[break_point:] += level_shift
+
             created_breaks.append(break_point)
             prev_point = break_point
 
-        info['shift_indices'] = created_breaks
-        info['shift_magnitudes'] = magnitudes
-    
-        # Reconstruct series
-        if seasonal_period is None:
-            series = shift_target
-        elif isinstance(seasonal_period, int):
-            series = shift_target + seasonal_component
-        elif isinstance(seasonal_period, (list, tuple)):
-            series = shift_target + seasonal_component.sum(axis=1)
+        # =====================================================
+        # RECONSTRUCT SERIES
+        # =====================================================
 
         noise = np.random.normal(0, noise_std, n)
-        series += noise
 
-        df.loc[:,'data'] = series
-        df.loc[:,'stationary'] = 0
+        series = (
+            series
+            + level_component
+            + noise
+        )
+
+        # =====================================================
+        # METADATA
+        # =====================================================
+
+        info["shift_indices"] = created_breaks
+        info["shift_magnitudes"] = magnitudes
+        info["level_component"] = level_component.copy()
+
+        df.loc[:, "data"] = series
+        df.loc[:, "stationary"] = 0
+
+        # =====================================================
+        # LOCALIZATION LABELS
+        # =====================================================
 
         if is_loc is True:
             mean_shift_label = np.zeros(n, dtype=int)
@@ -4101,122 +4317,303 @@ class TimeSeriesGenerator:
         seasonal_period=None,
         slope=None,
         intercept=None,
+        trend_component=None,
+        seasonal_component=None,
+        level_component=None,
+        difference_lags=None,
     ):
-        series = df["data"].copy()
+        series = df["data"].to_numpy(dtype=float, copy=True)
         n = len(series)
 
         min_distance = 0.1 * n
         created_breaks = []
         variance_change_factors = []
 
-        if seasonal_period is None:
-            seasonal_component = np.zeros(n)
+        # =====================================================
+        # DIFFERENCING CONFIGURATION
+        # =====================================================
 
-            if slope is not None and intercept is not None:
-                trend_component = intercept + slope * np.arange(n)
-                residual_component = series - trend_component
-            else:
-                trend_component = np.zeros(n)
-                residual_component = series.copy()
+        lags = (
+            list(difference_lags)
+            if difference_lags is not None
+            else []
+        )
 
-        elif isinstance(seasonal_period, int):
-            stl = STL(
-                series,
-                period=seasonal_period,
-                robust=True
+        if any(
+            not isinstance(lag, (int, np.integer))
+            or lag <= 0
+            for lag in lags
+        ):
+            raise ValueError(
+                "Differencing lags must be positive integers."
             )
-            result = stl.fit()
 
-            trend_component = result.trend
-            seasonal_component = result.seasonal
-            residual_component = result.resid
+        offset = sum(lags)
 
-        elif isinstance(seasonal_period, (list, tuple)):
-            mstl = MSTL(
-                series,
-                periods=seasonal_period
+        if n - offset < 2:
+            raise ValueError(
+                "Insufficient observations after differencing."
             )
-            result = mstl.fit()
 
-            trend_component = result.trend
-            seasonal_component = result.seasonal
-            residual_component = result.resid
+        # =====================================================
+        # DETERMINISTIC TREND COMPONENT
+        # =====================================================
+
+        if trend_component is not None:
+            trend_component = np.asarray(
+                trend_component, dtype=float
+            )
+
+        elif slope is not None and intercept is not None:
+            trend_component = (
+                intercept + slope * np.arange(n)
+            )
 
         else:
+            trend_component = np.zeros(n, dtype=float)
+
+        if trend_component.shape != (n,):
+            raise ValueError(
+                "trend_component must match series length."
+            )
+
+        if not np.all(np.isfinite(trend_component)):
+            raise ValueError(
+                "trend_component contains non-finite values."
+            )
+
+        # =====================================================
+        # EXISTING LEVEL-SHIFT COMPONENT
+        # =====================================================
+
+        if level_component is not None:
+            level_component = np.asarray(
+                level_component, dtype=float
+            )
+
+        else:
+            level_component = np.zeros(n, dtype=float)
+
+        if level_component.shape != (n,):
+            raise ValueError(
+                "level_component must match series length."
+            )
+
+        if not np.all(np.isfinite(level_component)):
+            raise ValueError(
+                "level_component contains non-finite values."
+            )
+
+        # =====================================================
+        # REMOVE KNOWN TREND AND LEVEL COMPONENTS
+        # =====================================================
+
+        protected_component = (
+            trend_component + level_component
+        )
+
+        residual_component = (
+            series - protected_component
+        )
+
+        # =====================================================
+        # DETERMINISTIC SEASONAL COMPONENT
+        # =====================================================
+
+        if seasonal_component is not None:
+
+            seasonal_component = np.asarray(
+                seasonal_component, dtype=float
+            )
+
+            if seasonal_component.shape != (n,):
+                raise ValueError(
+                    "seasonal_component must match series length."
+                )
+
+            if not np.all(np.isfinite(seasonal_component)):
+                raise ValueError(
+                    "seasonal_component contains non-finite values."
+                )
+
+            protected_component += seasonal_component
+            residual_component -= seasonal_component
+
+        # Known stochastic process:
+        # do not use STL/MSTL to estimate a deterministic
+        # seasonal component from stochastic seasonality.
+        elif difference_lags is not None:
+            pass
+
+        # Fallback for series without known component information.
+        elif isinstance(seasonal_period, (int, np.integer)):
+
+            result = STL(
+                residual_component,
+                period=int(seasonal_period),
+                robust=True
+            ).fit()
+
+            protected_component += (
+                np.asarray(result.trend, dtype=float)
+                + np.asarray(result.seasonal, dtype=float)
+            )
+
+            residual_component = np.asarray(
+                result.resid,
+                dtype=float
+            ).copy()
+
+        elif isinstance(seasonal_period, (list, tuple)):
+
+            result = MSTL(
+                residual_component,
+                periods=seasonal_period
+            ).fit()
+
+            estimated_seasonal = np.asarray(
+                result.seasonal,
+                dtype=float
+            )
+
+            if estimated_seasonal.ndim == 2:
+                estimated_seasonal = estimated_seasonal.sum(
+                    axis=1
+                )
+
+            protected_component += (
+                np.asarray(result.trend, dtype=float)
+                + estimated_seasonal
+            )
+
+            residual_component = np.asarray(
+                result.resid,
+                dtype=float
+            ).copy()
+
+        elif seasonal_period is not None:
             raise ValueError(
                 "seasonal_period must be None, "
                 "an int, or a list/tuple of ints."
             )
 
-        # Decide break points
-        if (
-            num_breaks == 1
-            and location in ["beginning", "middle", "end"]
-        ):
-            if location == "beginning":
-                break_points = [
-                    np.random.randint(
-                        int(0.1 * n),
-                        int(0.3 * n)
-                    )
-                ]
+        # =====================================================
+        # TRANSFORM TO DIFFERENCED DOMAIN
+        # =====================================================
 
-            elif location == "middle":
-                break_points = [
-                    np.random.randint(
-                        int(0.4 * n),
-                        int(0.6 * n)
-                    )
-                ]
+        transformed_component = residual_component.copy()
 
-            elif location == "end":
-                break_points = [
-                    np.random.randint(
-                        int(0.7 * n),
-                        int(0.9 * n)
-                    )
-                ]
-
-        else:
-            candidates = np.arange(
-                int(0.1 * n),
-                int(0.9 * n)
+        for lag in lags:
+            transformed_component = (
+                transformed_component[lag:]
+                - transformed_component[:-lag]
             )
 
+        original_transformed = transformed_component.copy()
+
+        # =====================================================
+        # DECIDE BREAK POINTS
+        # =====================================================
+
+        lower = max(1, int(0.1 * n), offset)
+        upper = min(n - 1, int(0.9 * n))
+
+        if lower >= upper:
+            raise ValueError(
+                "No valid breakpoint range after differencing."
+            )
+
+        if num_breaks == 1 and location in (
+            "beginning", "middle", "end"
+        ):
+            if location == "beginning":
+                bounds = (0.1, 0.3)
+            elif location == "middle":
+                bounds = (0.4, 0.6)
+            else:
+                bounds = (0.7, 0.9)
+
+            location_lower = max(
+                lower,
+                int(bounds[0] * n)
+            )
+
+            location_upper = min(
+                upper,
+                int(bounds[1] * n)
+            )
+
+            if location_lower >= location_upper:
+                raise ValueError(
+                    f"No valid breakpoint for location={location} "
+                    "after differencing."
+                )
+
+            break_points = [
+                int(np.random.randint(
+                    location_lower,
+                    location_upper
+                ))
+            ]
+
+        else:
+            candidates = np.arange(lower, upper)
             break_points = []
 
             while (
                 len(break_points) < num_breaks
                 and len(candidates) > 0
             ):
-                point = np.random.choice(candidates)
+                raw_point = int(np.random.choice(candidates))
+                aligned = raw_point
 
-                if isinstance(seasonal_period, int):
-                    phase = point % seasonal_period
-                    point -= phase
+                if isinstance(seasonal_period, (int, np.integer)):
+                    aligned -= aligned % seasonal_period
 
-                elif isinstance(
-                    seasonal_period,
-                    (list, tuple)
+                elif isinstance(seasonal_period, (list, tuple)):
+                    period = int(np.random.choice(seasonal_period))
+                    aligned -= aligned % period
+
+                # Use phase alignment only when it is safe.
+                if (
+                    lower <= aligned < upper
+                    and all(
+                        abs(aligned - previous) >= min_distance
+                        for previous in break_points
+                    )
                 ):
-                    sp = np.random.choice(seasonal_period)
-                    phase = point % sp
-                    point -= phase
+                    point = aligned
 
-                if point not in break_points:
-                    break_points.append(point)
+                else:
+                    point = raw_point
 
-                    candidates = candidates[
-                        np.abs(candidates - point)
-                        >= min_distance
-                    ]
+                break_points.append(point)
+
+                candidates = candidates[
+                    np.abs(candidates - point) >= min_distance
+                ]
 
             break_points = sorted(break_points)
+
+            if len(break_points) != num_breaks:
+                raise ValueError(
+                    f"Could not place {num_breaks} breaks within "
+                    "the safe range and minimum-distance constraints."
+                )
+
+        # =====================================================
+        # VALIDATION
+        # =====================================================
 
         if signs is None or len(signs) != len(break_points):
             raise ValueError(
                 "signs must be a list with the same "
                 "length as the number of breaks."
+            )
+
+        if not np.isfinite(scale_factor) or scale_factor <= 0:
+            raise ValueError(
+                "scale_factor must be positive and finite."
             )
 
         info = {
@@ -4226,43 +4623,123 @@ class TimeSeriesGenerator:
             "location": location
         }
 
-        # Apply variance shifts
+        # =====================================================
+        # APPLY MEAN-PRESERVING VARIANCE SHIFTS
+        # =====================================================
+
+        cumulative_factor = 1.0
+
         for i, break_point in enumerate(break_points):
+
             variance_factor = np.random.uniform(1.5, 3)
-            variance_change_factors.append(variance_factor)
+
+            variance_change_factors.append(
+                variance_factor
+            )
+
+            factor = variance_factor * scale_factor
 
             if signs[i] > 0:
-                residual_component[break_point:] *= (
-                    variance_factor * scale_factor
-                )
+                cumulative_factor *= factor
 
             elif signs[i] < 0:
-                residual_component[break_point:] /= (
-                    variance_factor * scale_factor
+                cumulative_factor /= factor
+
+            end = (
+                break_points[i + 1]
+                if i + 1 < len(break_points)
+                else n
+            )
+
+            # Map original indices to differenced-domain indices.
+            transformed_start = break_point - offset
+            transformed_end = end - offset
+
+            segment = transformed_component[
+                transformed_start:transformed_end
+            ]
+
+            if len(segment) == 0:
+                raise ValueError(
+                    "Variance shift cannot use an empty segment."
                 )
+
+            if not np.all(np.isfinite(segment)):
+                raise ValueError(
+                    "Variance-shift segment contains "
+                    "non-finite values."
+                )
+
+            segment_mean = np.mean(segment)
+
+            transformed_component[
+                transformed_start:transformed_end
+            ] = (
+                segment_mean
+                + cumulative_factor
+                * (segment - segment_mean)
+            )
 
             created_breaks.append(break_point)
 
-        # Reconstruct series
-        if seasonal_period is None:
-            series = (
-                trend_component
-                + residual_component
+        # =====================================================
+        # INVERSE DIFFERENCING AND RECONSTRUCTION
+        # =====================================================
+
+        if lags:
+
+            # Reconstruct only the change introduced by
+            # variance scaling, preserving initial conditions.
+            delta = (
+                transformed_component
+                - original_transformed
             )
 
-        elif isinstance(seasonal_period, int):
-            series = (
-                trend_component
-                + seasonal_component
-                + residual_component
+            for lag in reversed(lags):
+
+                reconstructed_change = np.zeros(
+                    len(delta) + lag,
+                    dtype=float
+                )
+
+                for j in range(
+                    lag,
+                    len(reconstructed_change)
+                ):
+                    reconstructed_change[j] = (
+                        reconstructed_change[j - lag]
+                        + delta[j - lag]
+                    )
+
+                delta = reconstructed_change
+
+            reconstructed_series = series + delta
+
+        else:
+
+            # Original level-domain implementation.
+            reconstructed_series = (
+                protected_component
+                + transformed_component
             )
 
-        elif isinstance(seasonal_period, (list, tuple)):
-            series = (
-                trend_component
-                + seasonal_component.sum(axis=1)
-                + residual_component
+        if not np.all(np.isfinite(reconstructed_series)):
+            raise ValueError(
+                "Variance-shift reconstruction contains "
+                "non-finite values."
             )
+
+        # Preserve observations before the first breakpoint exactly.
+        if break_points:
+            first_break = break_points[0]
+
+            series[first_break:] = (
+                reconstructed_series[first_break:]
+            )
+
+        # =====================================================
+        # METADATA
+        # =====================================================
 
         info["shift_indices"] = created_breaks
         info["shift_magnitudes"] = variance_change_factors
@@ -4270,7 +4747,10 @@ class TimeSeriesGenerator:
         df.loc[:, "data"] = series
         df.loc[:, "stationary"] = 0
 
-        # Create structural-break regime labels only when requested
+        # =====================================================
+        # LOCALIZATION LABELS
+        # =====================================================
+
         if is_loc is True:
             variance_shift_label = np.zeros(
                 n,
@@ -4303,121 +4783,165 @@ class TimeSeriesGenerator:
         slope=None,
         intercept=None,
         seasonal_period=None,
-        noise_std=None
+        noise_std=None,
+        trend_component=None,
+        seasonal_component=None,
     ):
-        series = df["data"].copy()
+        series = df["data"].to_numpy(dtype=float, copy=True)
         n = len(series)
 
         min_distance = 0.1 * n
 
         noise_std = (
-            noise_std
-            if noise_std is not None
+            noise_std if noise_std is not None
             else np.random.uniform(0.01, 0.05)
         )
 
         created_breaks = []
         created_change_types = []
 
-        if slope is None or intercept is None:
+        # =====================================================
+        # ORIGINAL DETERMINISTIC TREND
+        # =====================================================
+
+        if n < 2:
             raise ValueError(
-                "slope and intercept must be provided for trend shift."
+                "Trend shift requires at least two observations."
             )
 
-        if seasonal_period is None:
-            original_trend = intercept + slope * np.arange(n)
-            residual_component = series - original_trend
+        if trend_component is not None:
 
-        elif isinstance(seasonal_period, int):
-            stl = STL(
-                series,
-                period=seasonal_period,
-                robust=True
+            original_trend = np.asarray(
+                trend_component, dtype=float
+            ).copy()
+
+        elif slope is not None and intercept is not None:
+
+            original_trend = (
+                intercept + slope * np.arange(n)
             )
-            result = stl.fit()
-
-            seasonal_component = result.seasonal
-            residual_component = result.resid
-
-        elif isinstance(seasonal_period, (list, tuple)):
-            mstl = MSTL(
-                series,
-                periods=seasonal_period
-            )
-            result = mstl.fit()
-
-            seasonal_component = result.seasonal
-            residual_component = result.resid
 
         else:
             raise ValueError(
-                "seasonal_period must be None, "
-                "an int, or a list/tuple of ints."
+                "Either trend_component or both slope and "
+                "intercept must be provided for trend shift."
             )
 
-        # Decide break points
-        if (
-            num_breaks == 1
-            and location in ["beginning", "middle", "end"]
+        if original_trend.shape != (n,):
+            raise ValueError(
+                "trend_component must match series length."
+            )
+
+        if not np.all(np.isfinite(original_trend)):
+            raise ValueError(
+                "trend_component contains non-finite values."
+            )
+
+        # =====================================================
+        # SEASONAL COMPONENT
+        # =====================================================
+
+        if seasonal_component is not None:
+
+            seasonal_component = np.asarray(
+                seasonal_component, dtype=float
+            )
+
+        else:
+            # If no explicit deterministic seasonal component
+            # is available, preserve seasonality implicitly
+            # within the residual component.
+            seasonal_component = np.zeros(n, dtype=float)
+
+        if seasonal_component.shape != (n,):
+            raise ValueError(
+                "seasonal_component must match series length."
+            )
+
+        if not np.all(np.isfinite(seasonal_component)):
+            raise ValueError(
+                "seasonal_component contains non-finite values."
+            )
+
+        # =====================================================
+        # RESIDUAL COMPONENT
+        # =====================================================
+
+        residual_component = (
+            series
+            - original_trend
+            - seasonal_component
+        )
+
+        # =====================================================
+        # DECIDE BREAK POINTS
+        # =====================================================
+
+        if num_breaks == 1 and location in (
+            "beginning", "middle", "end"
         ):
             if location == "beginning":
-                break_points = [
-                    np.random.randint(
-                        int(0.1 * n),
-                        int(0.3 * n)
-                    )
-                ]
-
+                bounds = (0.1, 0.3)
             elif location == "middle":
-                break_points = [
-                    np.random.randint(
-                        int(0.4 * n),
-                        int(0.6 * n)
-                    )
-                ]
+                bounds = (0.4, 0.6)
+            else:
+                bounds = (0.7, 0.9)
 
-            elif location == "end":
-                break_points = [
-                    np.random.randint(
-                        int(0.7 * n),
-                        int(0.9 * n)
-                    )
-                ]
+            break_points = [
+                int(np.random.randint(
+                    int(bounds[0] * n),
+                    int(bounds[1] * n)
+                ))
+            ]
 
         else:
-            candidates = np.arange(
-                int(0.1 * n),
-                int(0.9 * n)
-            )
-
+            lower = max(1, int(0.1 * n))
+            upper = min(n, int(0.9 * n))
+            candidates = np.arange(lower, upper)
             break_points = []
 
-            while (
-                len(break_points) < num_breaks
-                and len(candidates) > 0
-            ):
-                point = np.random.choice(candidates)
+            while len(break_points) < num_breaks and len(candidates) > 0:
 
-                if isinstance(seasonal_period, int):
-                    phase = point % seasonal_period
-                    point -= phase
+                raw_point = int(np.random.choice(candidates))
+                aligned = raw_point
+
+                if isinstance(seasonal_period, (int, np.integer)):
+                    aligned -= aligned % seasonal_period
 
                 elif isinstance(seasonal_period, (list, tuple)):
-                    sp = np.random.choice(seasonal_period)
-                    phase = point % sp
-                    point -= phase
+                    period = int(np.random.choice(seasonal_period))
+                    aligned -= aligned % period
 
-                if point not in break_points:
-                    break_points.append(point)
+                # Use phase alignment only when it is safe.
+                if (
+                    lower <= aligned < upper
+                    and all(
+                        abs(aligned - previous) >= min_distance
+                        for previous in break_points
+                    )
+                ):
+                    point = aligned
+                else:
+                    point = raw_point
 
-                    candidates = candidates[
-                        np.abs(candidates - point)
-                        >= min_distance
-                    ]
+                break_points.append(point)
+
+                candidates = candidates[
+                    np.abs(candidates - point) >= min_distance
+                ]
 
             break_points = sorted(break_points)
 
-        # Validate change_types input
+            if len(break_points) != num_breaks:
+                raise ValueError(
+                    f"Could not place {num_breaks} breaks within "
+                    "the safe range and minimum-distance constraints."
+                )
+
+        # =====================================================
+        # VALIDATE CHANGE TYPES
+        # =====================================================
+
         if (
             change_types is None
             or len(change_types) != len(break_points)
@@ -4427,11 +4951,19 @@ class TimeSeriesGenerator:
                 "length as the number of breaks."
             )
 
-        # Initialize trend array
-        current_slope = slope
-        current_level = intercept
+        # =====================================================
+        # INITIALIZE TREND ARRAY
+        # =====================================================
 
-        trend = np.zeros(n)
+        # Recover the actual slope and intercept,
+        # including any scaling applied during generation.
+        current_slope = (
+            original_trend[1] - original_trend[0]
+        )
+
+        current_level = original_trend[0]
+
+        trend = np.zeros(n, dtype=float)
         prev_point = 0
 
         info = {
@@ -4441,18 +4973,28 @@ class TimeSeriesGenerator:
             "location": location
         }
 
-        # Construct piecewise trend
+        # =====================================================
+        # CONSTRUCT PIECEWISE TREND
+        # =====================================================
+
         for i, break_point in enumerate(break_points + [n]):
-            slope_change_factor = np.random.uniform(1.5, 4.5)
+
+            slope_change_factor = np.random.uniform(
+                1.5, 4.5
+            )
+
             segment_length = break_point - prev_point
 
             if segment_length > 0:
+
                 segment_trend = (
                     current_level
-                    + current_slope * np.arange(segment_length)
+                    + current_slope
+                    * np.arange(segment_length)
                 )
 
                 trend[prev_point:break_point] = segment_trend
+
                 current_level = segment_trend[-1]
 
             if break_point == n:
@@ -4461,9 +5003,11 @@ class TimeSeriesGenerator:
             change_type = change_types[i]
 
             if change_type == "direction_change":
+
                 current_slope = -current_slope
 
             elif change_type == "magnitude_change":
+
                 current_slope = (
                     current_slope
                     * slope_change_factor
@@ -4471,6 +5015,7 @@ class TimeSeriesGenerator:
                 )
 
             elif change_type == "direction_and_magnitude_change":
+
                 current_slope = (
                     -current_slope
                     * slope_change_factor
@@ -4485,51 +5030,45 @@ class TimeSeriesGenerator:
 
             created_breaks.append(break_point)
             created_change_types.append(change_type)
+
             prev_point = break_point
 
-        info["shift_indices"] = created_breaks
-        info["shift_types"] = created_change_types
+        # =====================================================
+        # RECONSTRUCT SERIES
+        # =====================================================
 
-        # Reconstruct series
         noise = np.random.normal(
             0,
             noise_std,
             size=n
         )
 
-        if seasonal_period is None:
-            series = (
-                trend
-                + residual_component
-                + noise
-            )
+        series = (
+            trend
+            + seasonal_component
+            + residual_component
+            + noise
+        )
 
-        elif isinstance(seasonal_period, int):
-            series = (
-                trend
-                + seasonal_component
-                + residual_component
-                + noise
-            )
+        # =====================================================
+        # METADATA
+        # =====================================================
 
-        elif isinstance(seasonal_period, (list, tuple)):
-            series = (
-                trend
-                + seasonal_component.sum(axis=1)
-                + residual_component
-                + noise
-            )
+        info["shift_indices"] = created_breaks
+        info["shift_types"] = created_change_types
 
-        # Update dataframe
+        # Store the new piecewise deterministic trend.
+        info["trend_component"] = trend.copy()
+
         df.loc[:, "data"] = series
         df.loc[:, "stationary"] = 0
 
-        # Create structural-break regime labels only when requested
+        # =====================================================
+        # LOCALIZATION LABELS
+        # =====================================================
+
         if is_loc is True:
-            trend_shift_label = np.zeros(
-                n,
-                dtype=int
-            )
+            trend_shift_label = np.zeros(n, dtype=int)
 
             for regime_number, break_point in enumerate(
                 sorted(created_breaks),

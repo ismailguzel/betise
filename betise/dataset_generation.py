@@ -65,6 +65,29 @@ FEATURE_ORDER = [
 # but canonical rules treat it as a mathematical base-family component.
 VOLATILITY_FEATURES = VOLATILITY_BASE_SERIES
 
+def final_stationarity_label(
+    base_components: List[str],
+    feature_components: List[str],
+    base_stationary: int,
+) -> int:
+    """BeTiSe's final-series stationary label, not a stationarity test.
+
+    A single, overlay-free AR/MA/ARMA/white-noise base is labeled 1.
+    A single, overlay-free ARFIMA base retains its d-dependent generator flag.
+    All other standalone bases, multi-base compositions, and feature overlays
+    are labeled 0 (including volatility and seasonality combinations).
+    """
+    if len(base_components) != 1 or len(feature_components) != 0:
+        return 0
+
+    base = base_components[0]
+    if base in {"ar", "ma", "arma", "white_noise"}:
+        return 1
+    if base == "arfima":
+        return int(bool(base_stationary))
+    return 0
+
+
     
 # ── PyArrow compatibility patch ───────────────────────────────────────────────
 
@@ -441,108 +464,305 @@ def apply_feature(
     params_cfg: Dict[str, Any],
     state: Dict[str, Any],
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+
     info: Dict[str, Any] = {}
 
-    # ── Trend overlays ────────────────────────────────────────────────────────
+    # ── Trend overlays ─────────────────────────────────────
+
     if feature_name == "linear_trend":
+
         p = params_cfg.get("trends", {}).get("linear_trend", {})
         sign = _parse_sign(feature_cfg.get("direction"))
-        slope = (_sample_value(p.get("slope")) if "slope" in p else None)
-        intercept = _sample_value(p.get("intercept", 1.0))
+
+        slope = (
+            _sample_value(p.get("slope"))
+            if "slope" in p else None
+        )
+
+        intercept = _sample_value(
+            p.get("intercept", 1.0)
+        )
 
         df, info = ts.generate_deterministic_trend_linear(
             df,
             sign=sign,
             slope=slope,
-            intercept=intercept)
+            intercept=intercept
+        )
 
-        # Keep the generated linear trend parameters so trend_shift can continue from the same trend.
+        # Store the original linear trend parameters.
         state["linear_trend_info"] = info
+
+        # Store the actual deterministic trend component.
+        state["trend_component"] = info["trend_component"]
 
         return df, info
 
     if feature_name == "quadratic_trend":
+
         p = params_cfg.get("trends", {}).get("quadratic_trend", {})
-        sign     = _parse_sign(feature_cfg.get("direction"))
-        a        = _sample_value(p.get("a")) if "a" in p else None
-        b        = _sample_value(p.get("b")) if "b" in p else None
-        c        = _sample_value(p.get("c")) if "c" in p else None
-        location = feature_cfg.get("location", p.get("location", "center"))
-        return ts.generate_deterministic_trend_quadratic(df, sign=sign, a=a, b=b, c=c, location=location)
+        sign = _parse_sign(feature_cfg.get("direction"))
+
+        a = _sample_value(p.get("a")) if "a" in p else None
+        b = _sample_value(p.get("b")) if "b" in p else None
+        c = _sample_value(p.get("c")) if "c" in p else None
+
+        location = feature_cfg.get(
+            "location",
+            p.get("location", "center")
+        )
+
+        df, info = ts.generate_deterministic_trend_quadratic(
+            df,
+            sign=sign,
+            a=a,
+            b=b,
+            c=c,
+            location=location
+        )
+
+        state["trend_component"] = info["trend_component"]
+
+        return df, info
 
     if feature_name == "cubic_trend":
-        p         = params_cfg.get("trends", {}).get("cubic_trend", {})
-        sign      = _parse_sign(feature_cfg.get("direction"))
-        amplitude = _sample_value(p.get("amplitude", 10.0))
-        location  = feature_cfg.get("location", p.get("location", "center"))
-        return ts.generate_deterministic_trend_cubic(df, sign=sign, amplitude=amplitude, location=location)
+
+        p = params_cfg.get("trends", {}).get("cubic_trend", {})
+        sign = _parse_sign(feature_cfg.get("direction"))
+
+        amplitude = _sample_value(
+            p.get("amplitude", 10.0)
+        )
+
+        location = feature_cfg.get(
+            "location",
+            p.get("location", "center")
+        )
+
+        df, info = ts.generate_deterministic_trend_cubic(
+            df,
+            sign=sign,
+            amplitude=amplitude,
+            location=location
+        )
+
+        state["trend_component"] = info["trend_component"]
+
+        return df, info
 
     if feature_name == "exponential_trend":
-        p    = params_cfg.get("trends", {}).get("exponential_trend", {})
+
+        p = params_cfg.get("trends", {}).get(
+            "exponential_trend", {}
+        )
+
         sign = _parse_sign(feature_cfg.get("direction"))
-        a    = _sample_value(p.get("a")) if "a" in p else None
-        b    = _sample_value(p.get("b")) if "b" in p else None
-        return ts.generate_deterministic_trend_exponential(df, sign=sign, a=a, b=b)
+
+        a = _sample_value(p.get("a")) if "a" in p else None
+        b = _sample_value(p.get("b")) if "b" in p else None
+
+        df, info = ts.generate_deterministic_trend_exponential(
+            df,
+            sign=sign,
+            a=a,
+            b=b
+        )
+
+        state["trend_component"] = info["trend_component"]
+
+        return df, info
 
     if feature_name == "damped_trend":
-        p = params_cfg.get("trends",{}).get("damped_trend",{})
+
+        p = params_cfg.get("trends", {}).get("damped_trend", {})
         sign = _parse_sign(feature_cfg.get("direction"))
-        a = (_sample_value(p.get("a")) if "a" in p else None)
+
+        a = (
+            _sample_value(p.get("a"))
+            if "a" in p else None
+        )
+
         if a is not None:
             a = sign * abs(a)
-        b = (_sample_value(p.get("b")) if "b" in p else None)
-        damping_rate = (_sample_value(p.get("damping_rate")) if "damping_rate" in p else None)
-        return ts.generate_deterministic_trend_damped(df,sign=sign,a=a,b=b,damping_rate=damping_rate)
 
-    # ── Structural breaks ─────────────────────────────────────────────────────
+        b = (
+            _sample_value(p.get("b"))
+            if "b" in p else None
+        )
+
+        damping_rate = (
+            _sample_value(p.get("damping_rate"))
+            if "damping_rate" in p else None
+        )
+
+        df, info = ts.generate_deterministic_trend_damped(
+            df,
+            sign=sign,
+            a=a,
+            b=b,
+            damping_rate=damping_rate
+        )
+
+        state["trend_component"] = info["trend_component"]
+
+        return df, info
+
+    # ── Structural breaks ──────────────────────────────────
+
     if feature_name in {"mean_shift", "variance_shift"}:
-        p            = params_cfg.get("structural_breaks", {}).get(feature_name, {})
-        mode         = feature_cfg.get("mode", "single")
-        direction    = _parse_sign(feature_cfg.get("direction", "up"))
-        num_breaks   = _resolve_count(feature_cfg.get("num_breaks"), 2, 4) if mode == "multiple" else 1
-        signs        = [direction] if mode == "single" else [random.choice([-1, 1]) for _ in range(num_breaks)]
-        location     = feature_cfg.get("location", "middle") if mode == "single" else None
-        scale_factor = _sample_value(p.get("scale_factor", 1.0))
+
+        p = params_cfg.get(
+            "structural_breaks", {}
+        ).get(feature_name, {})
+
+        mode = feature_cfg.get("mode", "single")
+
+        direction = _parse_sign(
+            feature_cfg.get("direction", "up")
+        )
+
+        num_breaks = (
+            _resolve_count(
+                feature_cfg.get("num_breaks"), 2, 4
+            )
+            if mode == "multiple" else 1
+        )
+
+        signs = (
+            [direction]
+            if mode == "single"
+            else [
+                random.choice([-1, 1])
+                for _ in range(num_breaks)
+            ]
+        )
+
+        location = (
+            feature_cfg.get("location", "middle")
+            if mode == "single" else None
+        )
+
+        scale_factor = _sample_value(
+            p.get("scale_factor", 1.0)
+        )
+
         seasonal_period = state.get("seasonal_period")
 
+        # Retrieve the actual deterministic components.
+        trend_component = state.get("trend_component")
+        seasonal_component = state.get("seasonal_component")
+        level_component = state.get("level_component")
+
+        # ── Mean shift ─────────────────────────────────────
+
         if feature_name == "mean_shift":
-            return ts.generate_mean_shift(
-                df, signs=signs, location=location,
-                num_breaks=num_breaks, scale_factor=scale_factor,
-                seasonal_period=seasonal_period)
+
+            df, info = ts.generate_mean_shift(
+                df,
+                signs=signs,
+                location=location,
+                num_breaks=num_breaks,
+                scale_factor=scale_factor,
+                seasonal_period=seasonal_period,
+                trend_component=trend_component,
+                seasonal_component=seasonal_component
+            )
+
+            # Store the actual cumulative level-shift component.
+            state["level_component"] = info["level_component"]
+
+            return df, info
+
+        # ── Variance shift ─────────────────────────────────
+
         return ts.generate_variance_shift(
-            df, signs=signs, location=location,
-            num_breaks=num_breaks, scale_factor=scale_factor,
-            seasonal_period=seasonal_period)
+            df,
+            signs=signs,
+            location=location,
+            num_breaks=num_breaks,
+            scale_factor=scale_factor,
+            seasonal_period=seasonal_period,
+            trend_component=trend_component,
+            seasonal_component=seasonal_component,
+            level_component=level_component,
+            difference_lags=state.get(
+                "variance_difference_lags"
+            )
+        )
+
+    # ── Trend shift ────────────────────────────────────────
 
     if feature_name == "trend_shift":
-        p = params_cfg.get("structural_breaks",{}).get("trend_shift",{})
-        mode = feature_cfg.get("mode","single")
-        num_breaks = (_resolve_count(feature_cfg.get("num_breaks"),2,4) if mode == "multiple" else 1)
-        location = (feature_cfg.get("location","middle") if mode == "single" else None)
-        scale_factor = _sample_value(p.get("scale_factor",1.0))
-        # Use the ACTUAL linear trend already applied to the series
+
+        p = params_cfg.get(
+            "structural_breaks", {}
+        ).get("trend_shift", {})
+
+        mode = feature_cfg.get("mode", "single")
+
+        num_breaks = (
+            _resolve_count(
+                feature_cfg.get("num_breaks"), 2, 4
+            )
+            if mode == "multiple" else 1
+        )
+
+        location = (
+            feature_cfg.get("location", "middle")
+            if mode == "single" else None
+        )
+
+        scale_factor = _sample_value(
+            p.get("scale_factor", 1.0)
+        )
+
+        # Retrieve the original linear trend parameters.
         linear_info = state.get("linear_trend_info")
+
         if linear_info is None:
-            raise ValueError("trend_shift requires an existing linear_trend to be applied before it.")
+            raise ValueError(
+                "trend_shift requires an existing "
+                "linear_trend to be applied before it."
+            )
+
         slope = linear_info.get("slope")
         intercept = linear_info.get("intercept")
-        if slope is None or intercept is None:
-            raise ValueError("linear_trend_info must contain both 'slope' and 'intercept' for trend_shift.")
-        default_change = feature_cfg.get("change_type","direction_change")
 
-        if (mode == "multiple" and default_change == "mixed"):
+        if slope is None or intercept is None:
+            raise ValueError(
+                "linear_trend_info must contain both "
+                "'slope' and 'intercept' for trend_shift."
+            )
+
+        default_change = feature_cfg.get(
+            "change_type",
+            "direction_change"
+        )
+
+        if mode == "multiple" and default_change == "mixed":
+
             valid_change_types = [
                 "direction_change",
                 "magnitude_change",
-                "direction_and_magnitude_change",]
+                "direction_and_magnitude_change",
+            ]
 
-            change_types = [random.choice(valid_change_types) for _ in range(num_breaks)]
+            change_types = [
+                random.choice(valid_change_types)
+                for _ in range(num_breaks)
+            ]
 
         else:
-            change_types = _ensure_list(feature_cfg.get("change_types",[default_change]),num_breaks,default_change)
+            change_types = _ensure_list(
+                feature_cfg.get(
+                    "change_types",
+                    [default_change]
+                ),
+                num_breaks,
+                default_change
+            )
 
-        return ts.generate_trend_shift(
+        df, info = ts.generate_trend_shift(
             df,
             slope=slope,
             intercept=intercept,
@@ -550,7 +770,16 @@ def apply_feature(
             num_breaks=num_breaks,
             change_types=change_types,
             seasonal_period=state.get("seasonal_period"),
-            scale_factor=scale_factor)
+            scale_factor=scale_factor,
+            trend_component=state.get("trend_component"),
+            seasonal_component=state.get("seasonal_component")
+        )
+
+        # Replace the original trend component with the
+        # newly generated piecewise deterministic trend.
+        state["trend_component"] = info["trend_component"]
+
+        return df, info
 
     # ── Anomalies ─────────────────────────────────────────────────────────────
     if feature_name == "point_anomaly":
@@ -626,6 +855,18 @@ def populate_family_metadata(
         meta["ar_coefs"] = info.get("ar_coefs")
         meta["ma_coefs"] = info.get("ma_coefs")
 
+        # Store the integration order for variance shifts.
+        if component_name in {
+            "random_walk",
+            "random_walk_drift"
+        }:
+            d = 1
+
+        else:
+            d = int(info.get("diff") or 0)
+
+        state["variance_difference_lags"] = [1] * d
+
     elif family == "volatility":
         meta["volatility_type"] = component_name
         meta["volatility_alpha"] = info.get("alpha")
@@ -696,12 +937,40 @@ def populate_family_metadata(
 
         state["seasonal_info"] = info
 
+        state["seasonal_component"] = info.get(
+            "seasonal_component"
+        )
+
         if periods:
             state["seasonal_period"] = (
                 int(periods[0])
                 if len(periods) == 1
                 else [int(p) for p in periods]
             )
+
+        # Store stochastic seasonal integration information.
+        if component_name in {"sarma", "sarima"}:
+
+            d = int(info.get("diff") or 0)
+            D = int(info.get("seasonal_diff") or 0)
+
+            lags = []
+
+            if D > 0:
+
+                if not periods:
+                    raise ValueError(
+                        "Seasonal differencing requires "
+                        "a valid seasonal period."
+                    )
+
+                period = int(periods[0])
+
+                lags.extend([period] * D)
+
+            lags.extend([1] * d)
+
+            state["variance_difference_lags"] = lags
 
     elif family == "fractional":
         meta["fractional_type"] = component_name
@@ -1126,7 +1395,12 @@ def generate_dataframe(cfg: Dict[str, Any]) -> Tuple[pd.DataFrame, Dict[str, Any
 
         state: Dict[str, Any] = {
             "seasonal_period": None,
-            "seasonal_info": None
+            "seasonal_info": None,
+            "linear_trend_info": None,
+            "trend_component": None,
+            "seasonal_component": None,
+            "level_component": None,
+            "variance_difference_lags": None
         }
 
         base_coefs, base_order = _base_metadata(base_series, base_info)
@@ -1198,9 +1472,21 @@ def generate_dataframe(cfg: Dict[str, Any]) -> Tuple[pd.DataFrame, Dict[str, Any
         meta["feature_components"] = list(rule_report.feature_components)
         meta["feature_families"] = list(rule_report.feature_families)
 
-        # ── Final stationarity / seasonality flags from df columns ────────────
-        meta["is_stationary"] = int(df["stationary"].iloc[0]) if "stationary" in df.columns else meta.get("is_stationary", 1)
-        meta["is_seasonal"]   = int(df["seasonal"].iloc[0])   if "seasonal"   in df.columns else meta.get("is_seasonal",   0)
+        # ── Final labels: use the same stationarity rule as the full pipeline ──
+        base_stationary = (
+            int(df["stationary"].iloc[0]) if "stationary" in df.columns else 0
+        )
+        final_stationary = final_stationarity_label(
+            base_components=rule_report.base_components,
+            feature_components=rule_report.feature_components,
+            base_stationary=base_stationary,
+        )
+        df["stationary"] = final_stationary
+        meta["is_stationary"] = final_stationary
+        meta["is_seasonal"] = (
+            int(df["seasonal"].iloc[0]) if "seasonal" in df.columns
+            else meta.get("is_seasonal", 0)
+        )
 
         # -----------------------------------------------------------------
         # Runtime validation gates

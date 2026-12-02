@@ -26,13 +26,13 @@
 
   "seasonality": {
     "single_seasonality": {
-      "period": [12],
+      "period": [5, 7, 12, 24, 52],
       "amplitude": [0.5, 2.0]
     },
 
     "multiple_seasonality": {
       "num_components": 2,
-      "periods": [7, 12, 24, 52],
+      "periods": [5, 7, 12, 24, 52],
       "amplitudes": [0.5, 2.0]
     },
 
